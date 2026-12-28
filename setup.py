@@ -1,6 +1,6 @@
 """
 PyPLIF HIPPOS
-HIPPOS Is PyPLIF On Steroids. A Molecular Interaction Fingerprinting Tool for Docking Results of Autodock Vina and PLANTS.
+RDKit-based direct protein-ligand interaction fingerprinting.
 """
 import sys
 from setuptools import setup, find_packages
@@ -28,7 +28,7 @@ setup(
     long_description=long_description,
     long_description_content_type="text/markdown",
     install_requires=[
-        "openbabel>=2.4.0",
+        "rdkit>=2022.9.1",
         "numpy>=1.6.2",
         "bitarray>=0.8.1"
     ],
@@ -65,8 +65,7 @@ setup(
     # Entry point
     entry_points = {
         'console_scripts': [
-            'hippos=pyplif_hippos.hippos:main',
-            'hippos-genref=pyplif_hippos.hippos_genref:main'
+            'hippos=pyplif_hippos.hippos:main'
         ],
     }
 

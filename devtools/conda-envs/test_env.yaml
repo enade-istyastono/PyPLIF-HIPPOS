@@ -10,7 +10,7 @@ dependencies:
     # Package dependencies
   - numpy
   - bitarray
-  - openbabel
+  - rdkit
   
     # Testing
   - pytest
@@ -19,6 +19,5 @@ dependencies:
 
     # Pip-only installs
   # - pip:
-  #   - openbabel-wheel
   #   - codecov
 

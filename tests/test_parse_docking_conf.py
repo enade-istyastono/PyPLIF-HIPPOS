@@ -1,6 +1,8 @@
-"""
-Test for functions in pyplif_hippos.initialize.parse_docking_conf
-"""
+"""Legacy Vina and PLANTS tests, not supported on this branch."""
+
+import pytest
+
+pytest.skip("Vina and PLANTS docking modes were removed from this branch", allow_module_level=True)
 
 # Import package, test suite, and other packages as needed
 import os

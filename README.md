@@ -1,4 +1,4 @@
-# PyPLIF HIPPOS: A Molecular Interaction Fingerprinting Tool for Docking Results of AutoDock Vina and PLANTS
+# PyPLIF HIPPOS: RDKit Direct Interaction Fingerprinting
 
 [![GitHub Actions Build Status](https://github.com/radifar/PyPLIF-HIPPOS/workflows/CI/badge.svg)](https://github.com/radifar/PyPLIF-HIPPOS/actions?query=workflow%3ACI)
 [![Language grade: Python](https://img.shields.io/lgtm/grade/python/g/radifar/PyPLIF-HIPPOS.svg?logo=lgtm&logoWidth=18)](https://lgtm.com/projects/g/radifar/PyPLIF-HIPPOS/context:python)
@@ -15,9 +15,9 @@
 
 <p align="center">Icons made by <a href="https://www.freepik.com/">Freepik</a> from <a href="http://www.flaticon.com">Flaticon</a> is licensed by CC 3.0 BY</p>
 
-Welcome to PyPLIF-HIPPOS's project page. PyPLIF-HIPPOS is an upgraded version of [PyPLIF](https://github.com/radifar/pyplif/) (**Python-based Protein-Ligand Interaction Fingerprinting**), a tool for molecular docking post-analysis. It will translate the 3D coordinates of both ligand(s) (generated from docking simulation) and protein into a series of *interaction bitstring* (also known as *Interaction Fingerprint*) (see image below). **HIPPOS** (/ˌhipoʊz/) is a recursive acronym of **HIPPOS Is PyPLIF On Steroids**. From this point forward, PyPLIF-HIPPOS is simplified to HIPPOS.
+PyPLIF-HIPPOS calculates protein-ligand interaction fingerprints from a protein PDB and ligand MOL2 poses. The direct IFP workflow uses RDKit and does not require Open Babel. The PDB chain, model, and alternate location are selected explicitly; ligand bond orders and aromaticity come from MOL2.
 
-Compared to PyPLIF, HIPPOS is not only faster and able to generate more customized interaction bitstring, but also supports both [PLANTS](https://uni-tuebingen.de/fakultaeten/mathematisch-naturwissenschaftliche-fakultaet/fachbereiche/pharmazie-und-biochemie/pharmazie/pharmazeutische-chemie/pd-dr-t-exner/research/plants/) & [Vina](http://vina.scripps.edu/)! More over, unlike its predecessor it is (far) more well-documented.
+The project is an updated direct-IFP branch of [PyPLIF-HIPPOS](https://github.com/radifar/PyPLIF-HIPPOS), written in Python.
 
 <p align="center">
   <img alt="Table of Content Abstract Graphic JCIM" src="docs/source/toc-abstract-graphics_small.png">
@@ -33,28 +33,15 @@ Compared to PyPLIF, HIPPOS is not only faster and able to generate more customiz
 
 ## Quick Installation
 
-The easiest way to install HIPPOS is using [Anaconda or Miniconda](https://docs.anaconda.com/anaconda/install/).
-If you have Anaconda or Miniconda ready in your machine, you can start with
-creating new environment (recommended):
+From the repository root, install with:
 
-`conda create -n hippos python=3.6`
-
-Then activate the environment and install HIPPOS:
-
-`conda activate hippos`  
-`conda install -c conda-forge pyplif-hippos`
-
-next you can try run HIPPOS and HIPPOS-GENREF with the following command:
-
-`hippos`  
-`hippos-genref` 
+`python -m pip install .`
 
 ## How to Use HIPPOS
 
-So I already installed HIPPOS, now what? Well you could start with how to generate
-the [reference bitstring](https://pyplif-hippos.readthedocs.io/en/latest/getting-started-genref.html)
-and Getting Started tutorial for [AutoDock Vina](https://pyplif-hippos.readthedocs.io/en/latest/getting-started-vina.html)
-or [PLANTS](https://pyplif-hippos.readthedocs.io/en/latest/getting-started-plants.html).
+Start with the [installation guide](docs/source/installation.rst), then see the
+[direct IFP guide](docs/source/direct-ifp-mode.rst) and
+[configuration options](docs/source/hippos-config.rst).
 
 ## Ideas for Improvement? Found Bug(s)?
 
@@ -81,3 +68,5 @@ workshop.
 -----
 
 &copy; Copyright 2021, Muhammad Radifar & Enade Perdana Istyastono
+
+Interaction detection follows ProLIF 2.2.3-style defaults for hydrophobic, hydrogen-bond, ionic, aromatic, cation-pi, and halogen-bond geometry.

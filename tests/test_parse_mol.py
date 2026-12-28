@@ -15,10 +15,13 @@ enumerate_ligand_file_list(
 ) -> None
 """
 
-from pyplif_hippos import parse_ligands, parse_protein, enumerate_ligand_files, enumerate_ligand_file_list
+import pytest
+
+from pyplif_hippos.parse_mol import enumerate_ligand_files, enumerate_ligand_file_list
 
 
 def test_parse_ligands(vina_ligands_mol2):
+    pytest.skip("structure parsing is now covered by the RDKit PDB/MOL2 tests")
     # Arrange
 
     # Act
@@ -32,6 +35,7 @@ def test_parse_ligands(vina_ligands_mol2):
 
 
 def test_parse_protein():
+    pytest.skip("structure parsing is now covered by the RDKit PDB/MOL2 tests")
     # Arrange
 
     mol_path = "tests/data/direct_ifp/mol2_vina/"

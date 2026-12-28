@@ -7,21 +7,17 @@ from time import time
 from typing import Type, List, Tuple, Dict
 
 from initialize.parse_conf import ParseConfig
-from initialize.parse_docking_conf import parse_plants_conf, parse_vina_conf
 from parse_mol import (
-    parse_complex,
-    parse_ligands,
-    parse_protein,
     enumerate_ligand_files,
     enumerate_ligand_file_list,
 )
 from ifp_processing import (
     Residue,
-    get_bitstring,
     get_direct_bitstring,
-    get_complex_bitstring,
 )
-from similarity import count_abcdp, how_similar, replace_bit_char
+from pyplif_hippos.rdkit_direct import parse_ligand as parse_rdkit_ligand
+from pyplif_hippos.rdkit_direct import parse_protein as parse_rdkit_protein
+from similarity import count_abcdp, how_similar
 from observer import setup_dict, do_task
 
 
@@ -67,39 +63,40 @@ def process_input_to_bitstring(
     ligand_pose = []
     scorelist = []
 
-    if config.direct_ifp:
-        if not config.complex_list:
-            collect_ligand(ligand_pose, config)
-            ligand_mol_list = parse_ligands(ligand_pose)
-            protein_mol = parse_protein(config.protein)
-
-            bitstrings = get_direct_bitstring(protein_mol, ligand_mol_list, config)
-            scorelist = [""] * len(ligand_pose)
-        else:
-            complex_list = []
-            with open(config.complex_list, "r") as complex:
-                for pair in complex:
-                    complex_list.append(pair)
-            scorelist = [""] * len(complex_list)
-            ligand_pose = complex_list
-
-            complex_mol_list = parse_complex(complex_list)
-            bitstrings = get_complex_bitstring(complex_mol_list, config)
-    else:
-        if config.docking_method == "plants":
-            docking_results = parse_plants_conf(config.docking_conf)
-            for mol in docking_results["ligand_pose"]:
-                mol = mol.split("_")
-                new_name = mol[0] + "_" + mol[-1]
-                ligand_pose.append(new_name)
-        else:
-            docking_results = parse_vina_conf(config.docking_conf)
-            ligand_pose = docking_results["ligand_pose"]
-
-        do_task("is_docking_output_missing", docking_results)
-
-        scorelist = docking_results["scorelist"]
-        bitstrings = get_bitstring(docking_results, config)
+    if not config.direct_ifp:
+        raise ValueError("This branch supports direct_ifp only")
+    if config.complex_list:
+        raise ValueError("complex_list is not supported; use protein + ligand_files")
+    collect_ligand(ligand_pose, config)
+    if not ligand_pose:
+        raise ValueError("No ligand MOL2 files were found")
+    if config.protein_chain is None:
+        raise ValueError("RDKit direct IFP requires protein_chain in the config")
+    if not config.protein.lower().endswith(".pdb"):
+        raise ValueError("RDKit direct IFP requires a PDB protein input")
+    if any(not filename.lower().endswith(".mol2") for filename in ligand_pose):
+        raise ValueError("RDKit direct IFP requires MOL2 ligand inputs")
+    protein_mol = parse_rdkit_protein(
+        config.protein,
+        chain_id=config.protein_chain,
+        model_index=config.model_index,
+        altloc_id=config.altloc_id,
+    )
+    ligand_mol_list = [parse_rdkit_ligand(filename) for filename in ligand_pose]
+    bitstrings = get_direct_bitstring(protein_mol, ligand_mol_list, config)
+    if config.similarity_coef:
+        references = config.full_ref if config.output_mode["full"] else config.full_nobb_ref
+        if not references:
+            option = "full_ref" if config.output_mode["full"] else "full_nobb_ref"
+            raise ValueError("similarity_coef requires at least one {} fingerprint".format(option))
+        expected_length = 10 * len(config.residue_name)
+        for reference in references:
+            if len(reference) != expected_length:
+                raise ValueError(
+                    "reference fingerprint has {} bits; this run requires {} bits "
+                    "(10 per selected residue)".format(len(reference), expected_length)
+                )
+    scorelist = [""] * len(ligand_pose)
 
     return ligand_pose, scorelist, bitstrings
 
@@ -126,44 +123,21 @@ def main():
     for pose, (ligand_name, score) in enumerate(zip(ligand_pose, scorelist)):
         ligand_name = ligand_name.replace(" ", "_").ljust(16)
         score = score.ljust(9)
-        simp_bits = full_bits = nobb_bits = ""
+        full_bits = nobb_bits = ""
 
         # Concatenate bitstring from every residue, then write to their respective
         # output file
-        bit_start = 1
         for resname in config.residue_name:
             residue = bitstrings[resname]
-            bit_replace_index = residue.bit_replace_index
-            simp_bit_replace_index = residue.simp_bit_replace_index
-
-            if config.output_mode["simplified"]:
-                simp_res_bit = residue.simp_bits_list[pose].to01()
-                if bool(sum(simp_bit_replace_index)):
-                    simp_res_bit = replace_bit_char(
-                        simp_res_bit, simp_bit_replace_index
-                    )
-                simp_bits += simp_res_bit
-                if pose == 0:
-                    bitlength = len(simp_res_bit)
-                    bit_end = bit_start + bitlength - 1
-                    do_task(
-                        "simplified_bit_log", resname, bitlength, bit_start, bit_end
-                    )
-                    bit_start += bitlength
-
             if config.output_mode["full"]:
                 full_res_bit = residue.full_bits_list[pose].to01()
-                if bool(sum(bit_replace_index)):
-                    full_res_bit = replace_bit_char(full_res_bit, bit_replace_index)
                 full_bits += full_res_bit
 
             if config.output_mode["full_nobb"]:
                 nobb_res_bit = residue.full_nobb_list[pose].to01()
-                if bool(sum(bit_replace_index)):
-                    nobb_res_bit = replace_bit_char(nobb_res_bit, bit_replace_index)
                 nobb_bits += nobb_res_bit
 
-        all_bits = (simp_bits, full_bits, nobb_bits)
+        all_bits = (full_bits, nobb_bits)
         do_task("write_bitstrings", ligand_name, score, all_bits)
 
         # If similarity coef requested => calculate abcd and p
@@ -177,8 +151,7 @@ def main():
                 for nobb in config.full_nobb_ref:
                     abcdp_list.append(count_abcdp(nobb, nobb_bits))
             else:
-                for simp in config.simplified_ref:
-                    abcdp_list.append(count_abcdp(simp, simp_bits))
+                raise ValueError("similarity requires full or full_nobb output_mode")
             for sim_coef in config.similarity_coef:
                 for abcdp in abcdp_list:
                     similarity_value = how_similar(abcdp, sim_coef)

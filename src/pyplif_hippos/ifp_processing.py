@@ -1,252 +1,81 @@
-from collections import namedtuple
 import numpy as np
 from bitarray import bitarray
-from types import SimpleNamespace
-from ctypes import c_double
 
-try:
-    from itertools import zip_longest
-except ImportError:
-    from itertools import izip_longest as zip_longest
-
-try:
-    # Open Babel >= 3.0
-    from openbabel import openbabel as ob
-except ImportError:
-    import openbabel as ob
-
+from pyplif_hippos import rdkit_direct
 from PARAMETERS import (
     HYDROPHOBIC,
-    AROMATIC,
+    AROMATIC_F2F,
+    AROMATIC_E2F,
     HBOND,
     ELECTROSTATIC,
     HBOND_ANGLE,
-    AROMATIC_ANGLE_LOW,
-    AROMATIC_ANGLE_HIGH,
+    CATION_PI,
+    HALOGEN_BOND,
+    HALOGEN_AXD_ANGLE,
+    HALOGEN_XAR_ANGLE,
+    AROMATIC_F2F_PLANE_ANGLE,
+    AROMATIC_F2F_NORMAL_ANGLE,
+    AROMATIC_E2F_PLANE_ANGLE,
+    AROMATIC_E2F_NORMAL_ANGLE,
+    AROMATIC_E2F_INTERSECT_RADIUS,
+    PI_CATION_ANGLE,
 )
 
-"""
-    function:
-    - get_bitstring --> return residue_obj
-    - get_refbitstring --> return residue_obj_list (list --> multiple reference)
-    - assign_atoms --> return atom_group (dictionary),
-                       value: atom indices & possible interactions
-    - getRing --> return list of ring (from GetSSSR), used in assign_atoms
-    - getCrossModulus --> calculate the cross and modulus for ring angle calculation
-    - Residue class
-"""
+
+PROLIF_HYDROPHOBIC = (
+    "[c,s,Br,I,S&H0&v2,$([C;X2H0R0,X3H1R0,X4H2R0,X3H0,X4H1,X4H0]);+0;"
+    "!$([#6]~[#7,#8,#9])]"
+)
+PROLIF_DONOR = "[$([O,S,#7;+0]),$([Nv4+1]),$([n+]c[nH])]-[H]"
+PROLIF_ACCEPTOR = (
+    "[$([N&!$([NX3]-*=[O,N,P,S])&!$([ND2v3^2+0;H1,r5]-[CD4v4H1^3]-[CD2^2+0]=O)"
+    "&!$([NX3]-[a])&!$([Nv4+1])&!$(N=C(-[C,N])-N)])"
+    ",$([n+0&!X3&!$([n&r5]:[n&+r5])])"
+    ",$([O&!$([OX2](C)C=O)&!$(O(~a)~a)&!$(O=N-*)&!$([O-]-N=O)])"
+    ",$([o+0])"
+    ",$([F&$(F-[#6])&!$(F-[#6][F,Cl,Br,I])])]"
+)
+PROLIF_CATION = "[+{1-}!$(*~[*-{1-}]),$([NX3&!$([NX3]-O)]-[C]=[NX3+])]"
+PROLIF_ANION = "[-{1-}!$(*~[*+{1-}]),$(O=[C,S,P]-[O-])]"
 
 
 def get_direct_bitstring(protein_mol, ligand_mol_list, hippos_config):
-
-    res_name = hippos_config.residue_name
-    res_num = hippos_config.residue_number
-
     custom_settings = dict(
-        omit_interaction=hippos_config.omit_interaction,
         backbone=hippos_config.use_backbone,
         output_mode=hippos_config.output_mode,
         res_weight=hippos_config.res_weight,
     )
-
-    residue_obj = {}
-    for name, num in zip(res_name, res_num):
-        residue_obj[name] = Residue(protein_mol, name, num, custom_settings)
-
-    ligand_atom_groups = []
-    for ligand in ligand_mol_list:
-        ligand_atom_group = assign_atoms(ligand, "DIRECT")
-        ligand_atom_groups.append(ligand_atom_group)
-
-    for name in res_name:
-        residue_obj[name].calculateDirectIFP(ligand_mol_list, ligand_atom_groups)
-
-    return residue_obj
-
-
-def get_complex_bitstring(complex_list, hippos_config):
-    res_name = hippos_config.residue_name
-    res_num = hippos_config.residue_number
-
-    custom_settings = dict(
-        omit_interaction=hippos_config.omit_interaction,
-        backbone=hippos_config.use_backbone,
-        output_mode=hippos_config.output_mode,
-        res_weight=hippos_config.res_weight,
-    )
-
-    residue_obj_list = []
-    pseudo_residue_obj = {}
-
-    for protein, ligand in complex_list:
-        residue_obj = {}
-        for name, num in zip(res_name, res_num):
-            residue_obj[name] = Residue(protein, name, num, custom_settings)
-        ligand_atom_groups = [assign_atoms(ligand, "DIRECT")]
-        ligand_mol_list = [ligand]
-        for name in res_name:
-            residue_obj[name].calculateDirectIFP(ligand_mol_list, ligand_atom_groups)
-        residue_obj_list.append(residue_obj)
-    
-    for name in res_name:
-        pseudo_residue = SimpleNamespace()
-        pseudo_residue.bit_replace_index = residue_obj_list[0][name].bit_replace_index
-        pseudo_residue.simp_bit_replace_index = residue_obj_list[0][name].simp_bit_replace_index
-        pseudo_residue.simp_bits_list = []
-        pseudo_residue.full_bits_list = []
-        pseudo_residue.full_nobb_list = []
-
-        for i in range(len(complex_list)):
-            residue = residue_obj_list[i][name]
-            if residue.simplified:
-                pseudo_residue.simp_bits_list.append(residue.simp_bits_list[0])
-            if residue.full:
-                pseudo_residue.full_bits_list.append(residue.full_bits_list[0])
-            if residue.full_nobb:
-                pseudo_residue.full_nobb_list.append(residue.full_nobb_list[0])
-        pseudo_residue_obj[name] = pseudo_residue
-
-    return pseudo_residue_obj
-
-
-
-def get_bitstring(docking_results, hippos_config):
-    protein = docking_results["protein"]
-    res_name = hippos_config.residue_name
-    res_num = hippos_config.residue_number
-    ligands = docking_results["docked_ligands"]
-    flex_protein = docking_results["docked_proteins"]
-
-    custom_settings = dict(
-        omit_interaction=hippos_config.omit_interaction,
-        backbone=hippos_config.use_backbone,
-        output_mode=hippos_config.output_mode,
-        res_weight=hippos_config.res_weight,
-    )
-    """
-    Assigning residue_obj
-    key   => residue_name, eg. ASP107
-    value => Residue object
-    """
-
-    residue_obj = {}
-    for name, num in zip(res_name, res_num):
-        residue_obj[name] = Residue(protein, name, num, custom_settings)
-    """
-    Calculate IFP for each Residue in residue_obj
-    Calculate IFP using
-    docked_ligands => list of ob.OBMol
-    ligand_atom_group => Dictionary of atom indices & possible interaction
-    """
-
-    if hippos_config.docking_method == "vina":
-        ligand_atom_group = assign_atoms(ligands[0], "vina")
-        for name in res_name:
-            residue_obj[name].calculateIFPVina(ligands, ligand_atom_group)
-    else:
-        ligand_atom_group = assign_atoms(ligands[0], "plants")
-        for name in res_name:
-            residue_obj[name].calculateIFPPlants(
-                ligands, flex_protein, ligand_atom_group
-            )
-
-    return residue_obj
-
-
-def get_refbitstring(genref_config):
-    proteins = genref_config.proteins
-    ligands = genref_config.ligands
-    res_name = genref_config.residue_name
-    res_num = genref_config.residue_number
-
-    custom_settings = {
-        "omit_interaction": [],
-        "backbone": genref_config.use_backbone,
-        "res_weight": genref_config.res_weight,
-        "output_mode": genref_config.output_mode,
+    residue_obj = {
+        name: Residue(protein_mol, name, num, custom_settings)
+        for name, num in zip(hippos_config.residue_name, hippos_config.residue_number)
     }
-
-    residue_list = [{} for i in range(len(ligands))]
-
-    for i in range(len(proteins)):
-        molformat = proteins[i].split(".")[-1]
-
-        convert = ob.OBConversion()
-        convert.SetInFormat(molformat)
-
-        proteinmol = ob.OBMol()
-        ligandmol = ob.OBMol()
-
-        convert.ReadFile(proteinmol, proteins[i])
-        convert.ReadFile(ligandmol, ligands[i])
-        ligandmol.DeleteNonPolarHydrogens()
-        if molformat == "mol2":
-            ligand_atom_group = assign_atoms(ligandmol, "plants")
-        if molformat == "pdbqt":
-            ligand_atom_group = assign_atoms(ligandmol, "vina")
-
-        for name, num in zip(res_name, res_num):
-            residue_list[i][name] = Residue(proteinmol, name, num, custom_settings)
-            residue_list[i][name].calculateRef(ligandmol, ligand_atom_group)
-
-    return residue_list
+    ligand_atom_groups = [assign_atoms(ligand) for ligand in ligand_mol_list]
+    for name in hippos_config.residue_name:
+        residue_obj[name].calculateDirectIFP(ligand_mol_list, ligand_atom_groups)
+    return residue_obj
 
 
-def assign_atoms(ligand, charge_assignment):
-    hydrophobic = []
-    h_donor = []
-    h_accept = []
-    positive = []
-    negative = []
-    h_donorh = []
-
-    rings = getRing(ligand)
-
-    for atom in ob.OBMolAtomIter(ligand):
-        # Hydrophobic
-        # Hydrophobic atoms SMARTS pattern retrieved from
-        # http://www.molsoft.com/icm/smiles.html
-        if atom.MatchesSMARTS("[C&!$(C=O)&!$(C#N),S&^3,#17,#15,#35,#53]"):
+def assign_atoms(ligand):
+    hydrophobic, h_donor, h_accept, positive, negative, h_donorh, halogen = [], [], [], [], [], [], []
+    rings = rdkit_direct.get_rings(ligand)
+    for atom in rdkit_direct.iter_atoms(ligand):
+        if atom.MatchesSMARTS(PROLIF_HYDROPHOBIC):
             hydrophobic.append(atom.GetId())
-        # H Donor & Hydrogen bonded to H Donor
-        if atom.IsHbondDonor():
+        if atom.MatchesSMARTS(PROLIF_DONOR):
             h_donor.append(atom.GetId())
-            h_donorh_list = []
-            for hydrogen in ob.OBMolAtomIter(ligand):
-                if atom.IsConnected(hydrogen):
-                    h_donorh_list.append(hydrogen.GetId())
-            h_donorh.append(h_donorh_list)
-        # H Acceptor
-        if atom.IsHbondAcceptor():
+            h_donorh.append(
+                [hydrogen.GetId() for hydrogen in rdkit_direct.iter_atoms(ligand)
+                 if atom.IsConnected(hydrogen)]
+            )
+        if atom.MatchesSMARTS(PROLIF_ACCEPTOR):
             h_accept.append(atom.GetId())
-        # Electrostatic
-        if charge_assignment == "plants":
-            if atom.GetPartialCharge() > 0:
-                positive.append(atom.GetId())
-            if atom.GetPartialCharge() < 0:
-                negative.append(atom.GetId())
-        if charge_assignment == "vina":
-            if (atom.GetAtomicNum() == 7) and (atom.GetPartialCharge() >= -0.235):
-                positive.append(atom.GetId())
-            if (atom.GetAtomicNum() == 8) and (atom.GetPartialCharge() <= -0.648):
-                negative.append(atom.GetId())
-        if charge_assignment == "DIRECT":
-            if atom.MatchesSMARTS("[$([+1,+2,+3]),$([NX3&!$([NX3]-O)]-[C]=[NX3+])]"):
-                positive.append(atom.GetId())
-            if atom.MatchesSMARTS("[$([-1,-2,-3]),$(O=[C,S,P]-[O-])]"):
-                negative.append(atom.GetId())
-
-    # Create interaction matrix, similar to AAInteractionMatrix
-    interactions = []
-
-    interactions.append(1) if hydrophobic else interactions.append(0)
-    interactions.append(1) if rings else interactions.append(0)
-    interactions.append(1) if h_accept else interactions.append(0)
-    interactions.append(1) if h_donor else interactions.append(0)
-    interactions.append(1) if negative else interactions.append(0)
-    interactions.append(1) if positive else interactions.append(0)
-
-    atom_group = {
+        if atom.MatchesSMARTS(PROLIF_CATION):
+            positive.append(atom.GetId())
+        if atom.MatchesSMARTS(PROLIF_ANION):
+            negative.append(atom.GetId())
+        if atom.GetAtomicNum() in (17, 35, 53, 85):
+            halogen.append(atom.GetId())
+    return {
         "hydrophobic": hydrophobic,
         "h_donor": h_donor,
         "h_accept": h_accept,
@@ -254,125 +83,38 @@ def assign_atoms(ligand, charge_assignment):
         "negative": negative,
         "rings": rings,
         "h_donorh": h_donorh,
-        "interactions": interactions,
+        "halogen": halogen,
     }
-
-    return atom_group
-
-
-# return list of ring from GetSSSR
-def getRing(mol):
-    ringList = []
-    for ring in mol.GetSSSR():
-        if ring.IsAromatic:
-            path = ring._path
-            ringList.append(path)
-
-    return ringList
-
-
-def getCrossModulus(path3):
-    path3Coords = []
-    for i in path3:
-        # Get array from double pointer
-        coord = (c_double * 3).from_address(int(i.GetCoordinate()))
-        npcoord = np.array(coord)
-        path3Coords.append(npcoord)
-
-    a = path3Coords[0] - path3Coords[1]
-    b = path3Coords[0] - path3Coords[2]
-    crossProd = np.cross(a, b)
-    crossModulus = np.sqrt((crossProd * crossProd).sum())
-    return (crossProd, crossModulus)
-
-
-def calcRingAngle(cross1, cross2, modulus1, modulus2):
-    dot = np.dot(cross1, cross2)
-    cos_angle = dot / (modulus1 * modulus2)
-    ring_angle = np.arccos(cos_angle) * 180 / np.pi
-    return ring_angle
 
 
 class ResidueData:
-    bs_template = {
-        "ALA": bitarray("0"),
-        "CYS": bitarray("00"),
-        "ASP": bitarray("000"),
-        "GLU": bitarray("000"),
-        "PHE": bitarray("000"),
-        "GLY": bitarray("0"),
-        "HIS": bitarray("000000"),
-        "ILE": bitarray("0"),
-        "LYS": bitarray("000"),
-        "LEU": bitarray("0"),
-        "MET": bitarray("0"),
-        "ASN": bitarray("000"),
-        "PRO": bitarray("0"),
-        "GLN": bitarray("000"),
-        "ARG": bitarray("000"),
-        "SER": bitarray("00"),
-        "THR": bitarray("000"),
-        "VAL": bitarray("0"),
-        "TRP": bitarray("0000"),
-        "TYR": bitarray("00000"),
-    }
-
     hydrophobic = {
-        "ALA": {"id": [4], "bitarray": bitarray("1")},
-        "CYS": {"id": [4], "bitarray": bitarray("10")},
-        "ASP": {"id": [4], "bitarray": bitarray("100")},
-        "GLU": {"id": [4, 5], "bitarray": bitarray("100")},
-        "PHE": {"id": [4, 5, 6, 7, 8, 9, 10], "bitarray": bitarray("100")},
-        "GLY": {"id": [], "bitarray": bitarray("0")},
-        "HIS": {"id": [4, 5, 7, 9], "bitarray": bitarray("100000")},
-        "ILE": {"id": [4, 5, 6, 7], "bitarray": bitarray("1")},
-        "LYS": {"id": [4, 5, 6], "bitarray": bitarray("100")},
-        "LEU": {"id": [4, 5, 6, 7], "bitarray": bitarray("1")},
-        "MET": {"id": [4, 5, 7], "bitarray": bitarray("1")},
-        "ASN": {"id": [4], "bitarray": bitarray("100")},
-        "PRO": {"id": [4, 5, 6], "bitarray": bitarray("1")},
-        "GLN": {"id": [4, 5], "bitarray": bitarray("100")},
-        "ARG": {"id": [4, 5], "bitarray": bitarray("100")},
-        "THR": {"id": [6], "bitarray": bitarray("100")},
-        "VAL": {"id": [4, 5, 6], "bitarray": bitarray("1")},
-        "TRP": {"id": [4, 5, 6, 7, 9, 10, 11, 12, 13], "bitarray": bitarray("1000")},
-        "TYR": {"id": [4, 5, 6, 7, 8, 9, 10], "bitarray": bitarray("10000")},
+        "ALA": {"id": [4]}, "CYS": {"id": [4]}, "ASP": {"id": [4]},
+        "GLU": {"id": [4, 5]}, "PHE": {"id": [4, 5, 6, 7, 8, 9, 10]},
+        "GLY": {"id": []}, "HIS": {"id": [4, 5, 7, 9]},
+        "ILE": {"id": [4, 5, 6, 7]}, "LYS": {"id": [4, 5, 6]},
+        "LEU": {"id": [4, 5, 6, 7]}, "MET": {"id": [4, 5, 7]},
+        "ASN": {"id": [4]}, "PRO": {"id": [4, 5, 6]},
+        "GLN": {"id": [4, 5]}, "ARG": {"id": [4, 5]},
+        "THR": {"id": [6]}, "VAL": {"id": [4, 5, 6]},
+        "TRP": {"id": [4, 5, 6, 7, 9, 10, 11, 12, 13]},
+        "TYR": {"id": [4, 5, 6, 7, 8, 9, 10]},
     }
 
     aromatic = {
         "PHE": {
             "id": [5, 6, 7, 8, 9, 10],
-            "bitarrayF2F": bitarray("010"),
-            "bitarrayE2F": bitarray("001"),
         },
-        "HIS": {
-            "id": [5, 6, 7, 8, 9],
-            "bitarrayF2F": bitarray("010000"),
-            "bitarrayE2F": bitarray("001000"),
-        },
-        "TRP": {
-            "id": [5, 6, 7, 8, 9, 10, 11, 12, 13],
-            "bitarrayF2F": bitarray("0100"),
-            "bitarrayE2F": bitarray("0010"),
-        },
-        "TYR": {
-            "id": [5, 6, 7, 8, 9, 10],
-            "bitarrayF2F": bitarray("01000"),
-            "bitarrayE2F": bitarray("00100"),
-        },
+        "HIS": {"id": [5, 6, 7, 8, 9]},
+        "TRP": {"id": [5, 6, 7, 8, 9, 10, 11, 12, 13]},
+        "TYR": {"id": [5, 6, 7, 8, 9, 10]},
     }
 
     h_donor = {
-        "CYS": {"id": [5], "bitarray": bitarray("01")},
-        "HIS": {"id": [6], "bitarray": bitarray("000100")},
-        "LYS": {"id": [8], "bitarray": bitarray("010")},
-        "ASN": {"id": [7], "bitarray": bitarray("010")},
-        "GLN": {"id": [8], "bitarray": bitarray("010")},
-        "ARG": {"id": [7, 9, 10], "bitarray": bitarray("010")},
-        "SER": {"id": [5], "bitarray": bitarray("10")},
-        "THR": {"id": [5], "bitarray": bitarray("010")},
-        "TRP": {"id": [8], "bitarray": bitarray("0001")},
-        "TYR": {"id": [11], "bitarray": bitarray("00010")},
+        "CYS": {"id": [5]}, "HIS": {"id": [6]}, "LYS": {"id": [8]},
+        "ASN": {"id": [7]}, "GLN": {"id": [8]}, "ARG": {"id": [7, 9, 10]},
+        "SER": {"id": [5]}, "THR": {"id": [5]}, "TRP": {"id": [8]},
+        "TYR": {"id": [11]},
     }
 
     h_donorh = {
@@ -389,25 +131,17 @@ class ResidueData:
     }
 
     h_accept = {
-        "ASP": {"id": [6, 7], "bitarray": bitarray("010")},
-        "GLU": {"id": [7, 8], "bitarray": bitarray("010")},
-        "HIS": {"id": [9], "bitarray": bitarray("000010")},
-        "ASN": {"id": [6], "bitarray": bitarray("001")},
-        "GLN": {"id": [7], "bitarray": bitarray("001")},
-        "SER": {"id": [5], "bitarray": bitarray("01")},
-        "THR": {"id": [5], "bitarray": bitarray("001")},
-        "TYR": {"id": [11], "bitarray": bitarray("00001")},
+        "ASP": {"id": [6, 7]}, "GLU": {"id": [7, 8]}, "HIS": {"id": [9]},
+        "ASN": {"id": [6]}, "GLN": {"id": [7]}, "SER": {"id": [5]},
+        "THR": {"id": [5]}, "TYR": {"id": [11]},
     }
 
     positive = {
-        "LYS": {"id": [8], "bitarray": bitarray("001")},
-        "ARG": {"id": [7, 9, 10], "bitarray": bitarray("001")},
-        "HIS": {"id": [], "bitarray": bitarray("000001")},
+        "LYS": {"id": [8]}, "ARG": {"id": [7, 9, 10]}, "HIS": {"id": []},
     }
 
     negative = {
-        "ASP": {"id": [6, 7], "bitarray": bitarray("001")},
-        "GLU": {"id": [7, 8], "bitarray": bitarray("001")},
+        "ASP": {"id": [6, 7]}, "GLU": {"id": [7, 8]},
     }
 
     interactionList = [
@@ -451,20 +185,6 @@ class ResidueData:
         "TYR": (1, 1, 1, 1, 0, 0),
     }
 
-    omitted_bit = {
-        "hydrophobic": [0],
-        "aromatic": [1, 2],
-        "h_bond": [3, 4],
-        "electrostatic": [5, 6],
-        "h_bond_donor": [3],
-        "h_bond_acceptor": [4],
-        "electrostatic_positive": [5],
-        "electrostatic_negative": [6],
-        "aromatic_facetoface": [1],
-        "aromatic_edgetoface": [2],
-    }
-
-
 class Residue(ResidueData):
     """
     Class Residue
@@ -473,23 +193,20 @@ class Residue(ResidueData):
     """
 
     def __init__(self, protein, res_name, res_num, custom_settings):
-        self.residue = protein.GetResidue(int(res_num) - 1)
         self.res_name = res_name
         self.AA_name = res_name[:3]
         self.res_num = res_num
+        self.use_backbone = custom_settings["backbone"]
+        if isinstance(protein, rdkit_direct.Molecule):
+            self.residue = protein.GetResidueByNumber(res_num, self.AA_name)
+        else:
+            self.residue = protein.GetResidue(int(res_num) - 1)
         self.interactions = self.AAinteractionMatrix[self.AA_name]
-
-        self.bit_replace_index = [0, 0, 0, 0, 0, 0, 0]
-        for interaction in custom_settings["omit_interaction"]:
-            if res_name in interaction.res_name:
-                replace_bit = self.omitted_bit[interaction.interaction_type]
-                for i in replace_bit:
-                    self.bit_replace_index[i] = 1
 
         # Making atom index consistent by separating hydrogen and heavy atom
         self.heavyatoms = []
         self.hydrogens = []
-        for atom in ob.OBResidueAtomIter(self.residue):
+        for atom in rdkit_direct.residue_atoms(self.residue):
             if atom.GetAtomicNum() == 1 and atom.IsPolarHydrogen():
                 self.hydrogens.append(atom)
             else:
@@ -499,37 +216,15 @@ class Residue(ResidueData):
 
         if output_mode["full"]:
             self.full = True
-            self.full_bitstring = bitarray("0000000")
+            self.full_bitstring = bitarray("0000000000")
         else:
             self.full = False
 
         if output_mode["full_nobb"]:
             self.full_nobb = True
-            self.full_nobb_bitstring = bitarray("0000000")
+            self.full_nobb_bitstring = bitarray("0000000000")
         else:
             self.full_nobb = False
-
-        self.simp_bit_replace_index = []
-        if output_mode["simplified"]:
-            self.simplified = True
-            self.simp_bitstring = self.bs_template[res_name[:3]]
-
-            seven_bit_interactions = []
-            for i, bit in enumerate(self.interactions):
-                if i == 1:
-                    aromatic_bit = [bit, bit]
-                    seven_bit_interactions.extend(aromatic_bit)
-                else:
-                    seven_bit_interactions.append(bit)
-            if bool(sum(self.bit_replace_index)):
-                for i, bit in enumerate(seven_bit_interactions):
-                    if bit == 1:
-                        if self.bit_replace_index[i] == 1:
-                            self.simp_bit_replace_index.append(1)
-                        else:
-                            self.simp_bit_replace_index.append(0)
-        else:
-            self.simplified = False
 
         # --- Custom Residues ---
         # disulfide bridge
@@ -553,13 +248,29 @@ class Residue(ResidueData):
                     h_donorh_list = self.h_donorh[self.AA_name]["id"]
                     self.atomGroup["h_donorh"] = []
                     for h_list in h_donorh_list:
-                        hydrogen = [self.hydrogens[idx] for idx in h_list]
-                        self.atomGroup["h_donorh"].append(hydrogen)
+                        if all(idx < len(self.hydrogens) for idx in h_list):
+                            hydrogen = [self.hydrogens[idx] for idx in h_list]
+                            self.atomGroup["h_donorh"].append(hydrogen)
+                        else:
+                            self.atomGroup["h_donorh"].append([])
 
-        if self.AA_name in self.aromatic.keys():
-            path3 = self.aromatic[self.AA_name]["id"][:3]
-            self.path3atoms = [self.heavyatoms[i] for i in path3]
-            self.cross, self.modulus = getCrossModulus(self.path3atoms)
+        # Explicitly protonated histidine has two ring N-H groups and a
+        # positively charged imidazolium ring; neutral histidine does not.
+        if self.AA_name == "HIS" and len(self.heavyatoms) > 9:
+            ring_nitrogens = [self.heavyatoms[6], self.heavyatoms[9]]
+            if all(atom.IsHbondDonor() for atom in ring_nitrogens):
+                self.atomGroup["positive"] = ring_nitrogens
+
+        ring_ids = {
+            "PHE": [[5, 6, 7, 8, 9, 10]],
+            "TYR": [[5, 6, 7, 8, 9, 10]],
+            "HIS": [[5, 6, 7, 8, 9]],
+            "TRP": [[5, 6, 8, 9, 7], [7, 9, 11, 13, 12, 10]],
+        }.get(self.AA_name, [])
+        self.protein_pi_rings = [
+            [self.heavyatoms[i] for i in ids]
+            for ids in ring_ids if max(ids) < len(self.heavyatoms)
+        ]
 
         self.res_weight = custom_settings["res_weight"]
 
@@ -567,768 +278,268 @@ class Residue(ResidueData):
         self.full_bits_list = (
             [self.full_bitstring.copy() for i in range(pose_num)] if self.full else []
         )
-        self.simp_bits_list = (
-            [self.simp_bitstring.copy() for i in range(pose_num)]
-            if self.simplified
-            else []
-        )
         self.full_nobb_list = (
             [self.full_nobb_bitstring.copy() for i in range(pose_num)]
             if self.full_nobb
             else []
         )
 
-    def on_hydrophobic(self, bitlist):
-        simp, full, full_nobb = bitlist
-        if self.simplified:
-            hydrophobic_bit = self.hydrophobic[self.AA_name]["bitarray"]
-            simp |= hydrophobic_bit
-        if self.full:
-            full |= bitarray("1000000")
-        if self.full_nobb:
-            full_nobb |= bitarray("1000000")
+    @staticmethod
+    def _set_bit(full, full_nobb, index):
+        if full is not None:
+            full[index] = True
+        if full_nobb is not None:
+            full_nobb[index] = True
 
-    def on_aromatic(self, bitlist, path3atoms, flags):
-        simp, full, full_nobb = bitlist
-        ligCross, ligModulus = getCrossModulus(path3atoms)
-        ring_angle = calcRingAngle(self.cross, ligCross, self.modulus, ligModulus)
+    @staticmethod
+    def _centroid(atoms):
+        return np.mean([atom._point() for atom in atoms], axis=0)
 
-        if (AROMATIC_ANGLE_LOW >= ring_angle) or (AROMATIC_ANGLE_HIGH <= ring_angle):
-            if self.simplified:
-                simp |= self.aromatic[self.AA_name]["bitarrayF2F"]
-            if self.full:
-                full |= bitarray("0100000")
-            if self.full_nobb:
-                full_nobb |= bitarray("0100000")
-            flags[1] = 1
-        else:
-            if self.simplified:
-                simp |= self.aromatic[self.AA_name]["bitarrayE2F"]
-            if self.full:
-                full |= bitarray("0010000")
-            if self.full_nobb:
-                full_nobb |= bitarray("0010000")
-            flags[2] = 1
+    @classmethod
+    def _ring_geometry(cls, atoms):
+        xyz = np.asarray([atom._point() for atom in atoms], dtype=float)
+        centroid = xyz.mean(axis=0)
+        _, singular, vectors = np.linalg.svd(xyz - centroid, full_matrices=False)
+        if len(singular) < 2 or singular[0] < 1e-8 or singular[1] < 1e-8:
+            return centroid, None
+        normal = vectors[-1]
+        normal /= np.linalg.norm(normal)
+        return centroid, normal
 
-    def calculateIFPVina(self, ligands, ligand_atom_group):
-        self.setup_bitstring(len(ligands))
+    @staticmethod
+    def _acute_angle(vector1, vector2):
+        denom = np.linalg.norm(vector1) * np.linalg.norm(vector2)
+        if denom < 1e-8:
+            return None
+        cosine = np.clip(abs(np.dot(vector1, vector2) / denom), 0.0, 1.0)
+        return float(np.degrees(np.arccos(cosine)))
 
-        possible_interactions = []
-        for x, y in zip(self.interactions, ligand_atom_group["interactions"]):
-            possible_interactions.append(
-                1
-            ) if x and y else possible_interactions.append(0)
-
-        # acceptor, donor, negative, positive refer to ligand role
-        Interaction = namedtuple(
-            "Interaction", "hydrophobic aromatic acceptor donor negative positive"
+    @classmethod
+    def _pi_stacking_type(cls, ligand_atoms, protein_atoms):
+        lig_centroid, lig_normal = cls._ring_geometry(ligand_atoms)
+        prot_centroid, prot_normal = cls._ring_geometry(protein_atoms)
+        if lig_normal is None or prot_normal is None:
+            return None
+        centroid_vector = prot_centroid - lig_centroid
+        distance = float(np.linalg.norm(centroid_vector))
+        if distance < 1e-8:
+            return None
+        plane_angle = cls._acute_angle(lig_normal, prot_normal)
+        normal_angle = min(
+            angle for angle in (
+                cls._acute_angle(lig_normal, centroid_vector),
+                cls._acute_angle(prot_normal, centroid_vector),
+            ) if angle is not None
         )
-        possible = Interaction._make(possible_interactions)
 
-        for ligand, simp, full, full_nobb in zip_longest(
-            ligands, self.simp_bits_list, self.full_bits_list, self.full_nobb_list
+        if (
+            distance <= AROMATIC_F2F
+            and AROMATIC_F2F_PLANE_ANGLE[0] <= plane_angle <= AROMATIC_F2F_PLANE_ANGLE[1]
+            and AROMATIC_F2F_NORMAL_ANGLE[0] <= normal_angle <= AROMATIC_F2F_NORMAL_ANGLE[1]
         ):
-            bitlist = simp, full, full_nobb
-            interaction_flags = [0, 0, 0, 0, 0, 0, 0]
+            return 1
 
-            if possible.hydrophobic:
-                for ligand_id in ligand_atom_group["hydrophobic"]:
-                    atom1 = ligand.GetAtomById(ligand_id)
-                    for atom2 in self.atomGroup["hydrophobic"]:
-                        distance = atom1.GetDistance(atom2)
-                        if distance <= HYDROPHOBIC:
-                            self.on_hydrophobic(bitlist)
-                            interaction_flags[0] = 1
-                            break
-                    if interaction_flags[0]:
-                        break
+        if not (
+            distance <= AROMATIC_E2F
+            and AROMATIC_E2F_PLANE_ANGLE[0] <= plane_angle <= AROMATIC_E2F_PLANE_ANGLE[1]
+            and AROMATIC_E2F_NORMAL_ANGLE[0] <= normal_angle <= AROMATIC_E2F_NORMAL_ANGLE[1]
+        ):
+            return None
 
-            if possible.aromatic:
-                for path in ligand_atom_group["rings"]:
-                    path3atoms = [ligand.GetAtom(i) for i in path[:3]]
-                    for ligand_id in path:
-                        for atom in self.atomGroup["aromatic"]:
-                            distance = ligand.GetAtom(ligand_id).GetDistance(atom)
-                            if distance <= AROMATIC:
-                                self.on_aromatic(bitlist, path3atoms, interaction_flags)
-                                break
-                        if interaction_flags[1] | interaction_flags[2]:
-                            break
-                    if interaction_flags[1] and interaction_flags[2]:
-                        break
-
-            if possible.acceptor:
-                for ligand_id in ligand_atom_group["h_accept"]:
-                    ligand_atom = ligand.GetAtomById(ligand_id)
-                    for atom, h_list in zip(
-                        self.atomGroup["h_donor"], self.atomGroup["h_donorh"]
-                    ):
-                        distance = ligand_atom.GetDistance(atom)
-                        if distance <= HBOND:
-                            angle_flag = 0
-                            for hydrogen in h_list:
-                                angle = atom.GetAngle(hydrogen, ligand_atom)
-                                if angle > HBOND_ANGLE:
-                                    angle_flag = 1
-                                    break
-
-                            if angle_flag:
-                                if self.simplified:
-                                    simp |= self.h_donor[self.AA_name]["bitarray"]
-                                if self.full:
-                                    full |= bitarray("0001000")
-                                if self.full_nobb:
-                                    full_nobb |= bitarray("0001000")
-                                interaction_flags[3] = 1
-                                break
-                    if interaction_flags[3]:
-                        break
-
-            if possible.donor:
-                for ligand_id, h_list in zip(
-                    ligand_atom_group["h_donor"], ligand_atom_group["h_donorh"]
-                ):
-                    ligand_atom = ligand.GetAtomById(ligand_id)
-                    for atom in self.atomGroup["h_accept"]:
-                        distance = ligand_atom.GetDistance(atom)
-                        if distance <= HBOND:
-                            angle_flag = 0
-                            for h in h_list:
-                                hydrogen = ligand.GetAtomById(h)
-                                angle = ligand_atom.GetAngle(hydrogen, atom)
-                                if angle > HBOND_ANGLE:
-                                    angle_flag = 1
-                                    break
-                            if angle_flag:
-                                if self.simplified:
-                                    simp |= self.h_accept[self.AA_name]["bitarray"]
-                                if self.full:
-                                    full |= bitarray("0000100")
-                                if self.full_nobb:
-                                    full_nobb |= bitarray("0000100")
-                                interaction_flags[4] = 1
-                        if interaction_flags[4]:
-                            break
-
-            if possible.negative:
-                for ligand_id in ligand_atom_group["negative"]:
-                    ligand_atom = ligand.GetAtomById(ligand_id)
-                    for atom in self.atomGroup["positive"]:
-                        distance = ligand_atom.GetDistance(atom)
-                        if distance <= ELECTROSTATIC:
-                            if self.simplified:
-                                simp |= self.positive[self.AA_name]["bitarray"]
-                            if self.full:
-                                full |= bitarray("0000010")
-                            if self.full_nobb:
-                                full_nobb |= bitarray("0000010")
-                            interaction_flags[5] = 1
-                            break
-                    if interaction_flags[5]:
-                        break
-
-            if possible.positive:
-                for ligand_id in ligand_atom_group["positive"]:
-                    ligand_atom = ligand.GetAtomById(ligand_id)
-                    for atom in self.atomGroup["negative"]:
-                        distance = ligand_atom.GetDistance(atom)
-                        if distance <= ELECTROSTATIC:
-                            if self.simplified:
-                                simp |= self.negative[self.AA_name]["bitarray"]
-                            if self.full:
-                                full |= bitarray("0000001")
-                            if self.full_nobb:
-                                full_nobb |= bitarray("0000001")
-                            interaction_flags[6] = 1
-                            break
-                    if interaction_flags[6]:
-                        break
-
-            # calculate backbone
-            if self.full:
-                if ligand_atom_group["interactions"][0]:
-                    for ligand_id in ligand_atom_group["hydrophobic"]:
-                        ligand_atom = ligand.GetAtomById(ligand_id)
-                        bb_atom = self.heavyatoms[1]
-                        distance = ligand_atom.GetDistance(bb_atom)
-                        if distance <= HYDROPHOBIC:
-                            full |= bitarray("1000000")
-                            break
-                notPRO = False if self.AA_name == "PRO" else True
-                if ligand_atom_group["interactions"][3] and notPRO:
-                    for ligand_id in ligand_atom_group["h_accept"]:
-                        bb_atom = self.heavyatoms[0]
-                        ligand_atom = ligand.GetAtomById(ligand_id)
-                        distance = ligand_atom.GetDistance(bb_atom)
-                        if distance <= HBOND:
-                            hydrogen = self.hydrogens[0]
-                            angle = bb_atom.GetAngle(hydrogen, ligand_atom)
-                            if angle > HBOND_ANGLE:
-                                full |= bitarray("0001000")
-                                break
-                if ligand_atom_group["interactions"][2]:
-                    for ligand_id, h_list in zip(
-                        ligand_atom_group["h_donor"], ligand_atom_group["h_donorh"]
-                    ):
-                        ligand_atom = ligand.GetAtomById(ligand_id)
-                        bb_atom = self.heavyatoms[3]
-                        distance = ligand_atom.GetDistance(bb_atom)
-                        if distance <= HBOND:
-                            angle_flag = 0
-                            for h in h_list:
-                                hydrogen = ligand.GetAtomById(h)
-                                angle = ligand_atom.GetAngle(hydrogen, bb_atom)
-                                if angle > HBOND_ANGLE:
-                                    angle_flag = 1
-                                    break
-                            if angle_flag:
-                                full |= bitarray("0000100")
-                                break
-
-    def calculateIFPPlants(self, ligands, flex_proteins, ligand_atom_group):
-        self.setup_bitstring(len(ligands))
-        self.flex_residues = [
-            residue.GetName() for residue in ob.OBResidueIter(flex_proteins[0])
-        ]
-
-        possible_interactions = []
-        for x, y in zip(self.interactions, ligand_atom_group["interactions"]):
-            possible_interactions.append(
-                1
-            ) if x and y else possible_interactions.append(0)
-
-        # acceptor, donor, negative, positive refer to ligand role
-        Interaction = namedtuple(
-            "Interaction", "hydrophobic aromatic acceptor donor negative positive"
+        # ProLIF's T-shaped geometry check: plane intersection must pass
+        # within 1.5 Å of at least one ring centroid.
+        direction = np.cross(lig_normal, prot_normal)
+        matrix = np.array((lig_normal, prot_normal, direction), dtype=float)
+        if abs(float(np.linalg.det(matrix))) < 1e-8:
+            return None
+        offsets = np.array((np.dot(lig_normal, lig_centroid), np.dot(prot_normal, prot_centroid), 0.0))
+        point = np.linalg.solve(matrix, offsets)
+        direction /= np.linalg.norm(direction)
+        point += direction * np.dot(lig_centroid - point, direction)
+        intersection_distance = min(
+            np.linalg.norm(point - lig_centroid), np.linalg.norm(point - prot_centroid)
         )
-        possible = Interaction._make(possible_interactions)
+        return 2 if intersection_distance <= AROMATIC_E2F_INTERSECT_RADIUS else None
 
-        for ligand, flex, simp, full, full_nobb in zip_longest(
-            ligands,
-            flex_proteins,
-            self.simp_bits_list,
-            self.full_bits_list,
-            self.full_nobb_list,
-        ):
-            bitlist = simp, full, full_nobb
-            interaction_flags = [0, 0, 0, 0, 0, 0, 0]
-
-            if possible.hydrophobic:
-                for ligand_id in ligand_atom_group["hydrophobic"]:
-                    atom1 = ligand.GetAtomById(ligand_id)
-                    for atom2 in self.atomGroup["hydrophobic"]:
-                        distance = atom1.GetDistance(atom2)
-                        if distance <= HYDROPHOBIC:
-                            self.on_hydrophobic(bitlist)
-                            interaction_flags[0] = 1
-                            break
-                    if interaction_flags[0]:
-                        break
-
-            if possible.aromatic:
-                for path in ligand_atom_group["rings"]:
-                    path3atoms = [ligand.GetAtom(i) for i in path[:3]]
-                    for ligand_id in path:
-                        for atom in self.atomGroup["aromatic"]:
-                            distance = ligand.GetAtom(ligand_id).GetDistance(atom)
-                            if distance <= AROMATIC:
-                                self.on_aromatic(bitlist, path3atoms, interaction_flags)
-                                break
-                        if interaction_flags[1] | interaction_flags[2]:
-                            break
-                    if interaction_flags[1] and interaction_flags[2]:
-                        break
-
-            if possible.acceptor:
-                for ligand_id in ligand_atom_group["h_accept"]:
-                    ligand_atom = ligand.GetAtomById(ligand_id)
-                    for atom, h_list in zip(
-                        self.atomGroup["h_donor"], self.atomGroup["h_donorh"]
-                    ):
-                        distance = ligand_atom.GetDistance(atom)
-                        if distance <= HBOND:
-                            angle_flag = 0
-                            if self.res_name in self.flex_residues:
-                                for flex_atom in ob.OBMolAtomIter(flex):
-                                    if (flex_atom.GetAtomicNum() == 1) and (
-                                        flex_atom.GetResidue().GetName()
-                                        == self.res_name
-                                    ):
-                                        angle = atom.GetAngle(flex_atom, ligand_atom)
-                                        if angle > HBOND_ANGLE:
-                                            angle_flag = 1
-                                            break
-
-                            else:
-                                for hydrogen in h_list:
-                                    angle = atom.GetAngle(hydrogen, ligand_atom)
-                                    if angle > HBOND_ANGLE:
-                                        angle_flag = 1
-                                        break
-
-                            if angle_flag:
-                                if self.simplified:
-                                    simp |= self.h_donor[self.AA_name]["bitarray"]
-                                if self.full:
-                                    full |= bitarray("0001000")
-                                if self.full_nobb:
-                                    full_nobb |= bitarray("0001000")
-                                interaction_flags[3] = 1
-                                break
-                    if interaction_flags[3]:
-                        break
-
-            if possible.donor:
-                for ligand_id, h_list in zip(
-                    ligand_atom_group["h_donor"], ligand_atom_group["h_donorh"]
-                ):
-                    ligand_atom = ligand.GetAtomById(ligand_id)
-                    for atom in self.atomGroup["h_accept"]:
-                        distance = ligand_atom.GetDistance(atom)
-                        if distance <= HBOND:
-                            angle_flag = 0
-                            for h in h_list:
-                                hydrogen = ligand.GetAtomById(h)
-                                angle = ligand_atom.GetAngle(hydrogen, atom)
-                                if angle > HBOND_ANGLE:
-                                    angle_flag = 1
-                                    break
-                            if angle_flag:
-                                if self.simplified:
-                                    simp |= self.h_accept[self.AA_name]["bitarray"]
-                                if self.full:
-                                    full |= bitarray("0000100")
-                                if self.full_nobb:
-                                    full_nobb |= bitarray("0000100")
-                                interaction_flags[4] = 1
-                        if interaction_flags[4]:
-                            break
-
-            if possible.negative:
-                for ligand_id in ligand_atom_group["negative"]:
-                    ligand_atom = ligand.GetAtomById(ligand_id)
-                    for atom in self.atomGroup["positive"]:
-                        distance = ligand_atom.GetDistance(atom)
-                        if distance <= ELECTROSTATIC:
-                            if self.simplified:
-                                simp |= self.positive[self.AA_name]["bitarray"]
-                            if self.full:
-                                full |= bitarray("0000010")
-                            if self.full_nobb:
-                                full_nobb |= bitarray("0000010")
-                            interaction_flags[5] = 1
-                            break
-                    if interaction_flags[5]:
-                        break
-
-            if possible.positive:
-                for ligand_id in ligand_atom_group["positive"]:
-                    ligand_atom = ligand.GetAtomById(ligand_id)
-                    for atom in self.atomGroup["negative"]:
-                        distance = ligand_atom.GetDistance(atom)
-                        if distance <= ELECTROSTATIC:
-                            if self.simplified:
-                                simp |= self.negative[self.AA_name]["bitarray"]
-                            if self.full:
-                                full |= bitarray("0000001")
-                            if self.full_nobb:
-                                full_nobb |= bitarray("0000001")
-                            interaction_flags[6] = 1
-                            break
-                    if interaction_flags[6]:
-                        break
-
-            # calculate backbone
-            if self.full:
-                if ligand_atom_group["interactions"][0]:
-                    for ligand_id in ligand_atom_group["hydrophobic"]:
-                        ligand_atom = ligand.GetAtomById(ligand_id)
-                        bb_atom = self.heavyatoms[1]
-                        distance = ligand_atom.GetDistance(bb_atom)
-                        if distance <= HYDROPHOBIC:
-                            full |= bitarray("1000000")
-                            break
-                notPRO = False if self.AA_name == "PRO" else True
-                if ligand_atom_group["interactions"][3] and notPRO:
-                    for ligand_id in ligand_atom_group["h_accept"]:
-                        bb_atom = self.heavyatoms[0]
-                        ligand_atom = ligand.GetAtomById(ligand_id)
-                        distance = ligand_atom.GetDistance(bb_atom)
-                        if distance <= HBOND:
-                            hydrogen = self.hydrogens[0]
-                            angle = bb_atom.GetAngle(hydrogen, ligand_atom)
-                            if angle > HBOND_ANGLE:
-                                full |= bitarray("0001000")
-                                break
-                if ligand_atom_group["interactions"][2]:
-                    for ligand_id, h_list in zip(
-                        ligand_atom_group["h_donor"], ligand_atom_group["h_donorh"]
-                    ):
-                        ligand_atom = ligand.GetAtomById(ligand_id)
-                        bb_atom = self.heavyatoms[3]
-                        distance = ligand_atom.GetDistance(bb_atom)
-                        if distance <= HBOND:
-                            angle_flag = 0
-                            for h in h_list:
-                                hydrogen = ligand.GetAtomById(h)
-                                angle = ligand_atom.GetAngle(hydrogen, bb_atom)
-                                if angle > HBOND_ANGLE:
-                                    angle_flag = 1
-                                    break
-                            if angle_flag:
-                                full |= bitarray("0000100")
-                                break
+    def _protein_halogen_acceptors(self, include_backbone):
+        backbone_n = self.heavyatoms[0] if self.heavyatoms else None
+        backbone_o = self.heavyatoms[3] if len(self.heavyatoms) > 3 else None
+        atoms_by_index = {atom.index: atom for atom in self.residue.atoms}
+        acceptors = []
+        for atom in self.residue.atoms:
+            atomic_num = atom.GetAtomicNum()
+            if atomic_num not in (7, 8, 15, 16, 34, 52) and not atom.atom.GetIsAromatic():
+                continue
+            if atom.atom.GetFormalCharge() > 0 or atom is backbone_n:
+                continue
+            neighbors = []
+            for neighbor in atom.atom.GetNeighbors():
+                if neighbor.GetIdx() not in atoms_by_index:
+                    continue
+                bond = atom.mol.GetBondBetweenAtoms(atom.index, neighbor.GetIdx())
+                if bond is not None and bond.GetBondTypeAsDouble() == 3.0:
+                    continue
+                neighbors.append(atoms_by_index[neighbor.GetIdx()])
+            if neighbors and (include_backbone or atom is not backbone_o):
+                acceptors.append((atom, neighbors))
+        return acceptors
 
     def calculateDirectIFP(self, ligands, ligand_atom_groups):
+        """Calculate the 10-bit residue fingerprint using ProLIF-style rules."""
         self.setup_bitstring(len(ligands))
+        for pose, (ligand, group) in enumerate(zip(ligands, ligand_atom_groups)):
+            full = self.full_bits_list[pose] if self.full else None
+            full_nobb = self.full_nobb_list[pose] if self.full_nobb else None
+            h_donors = self.atomGroup.get("h_donor", [])
+            h_donor_h = self.atomGroup.get("h_donorh", [])
+            h_acceptors = self.atomGroup.get("h_accept", [])
+            positive_atoms = self.atomGroup.get("positive", [])
+            negative_atoms = self.atomGroup.get("negative", [])
 
-        for ligand, ligand_atom_group, simp, full, full_nobb in zip_longest(
-            ligands,
-            ligand_atom_groups,
-            self.simp_bits_list,
-            self.full_bits_list,
-            self.full_nobb_list,
-        ):
-
-            possible_interactions = []
-            for x, y in zip(self.interactions, ligand_atom_group["interactions"]):
-                possible_interactions.append(
-                    1
-                ) if x and y else possible_interactions.append(0)
-
-            # acceptor, donor, negative, positive refer to ligand role
-            Interaction = namedtuple(
-                "Interaction", "hydrophobic aromatic acceptor donor negative positive"
-            )
-            possible = Interaction._make(possible_interactions)
-
-            bitlist = simp, full, full_nobb
-            interaction_flags = [0, 0, 0, 0, 0, 0, 0]
-
-            if possible.hydrophobic:
-                for ligand_id in ligand_atom_group["hydrophobic"]:
-                    atom1 = ligand.GetAtomById(ligand_id)
-                    for atom2 in self.atomGroup["hydrophobic"]:
-                        distance = atom1.GetDistance(atom2)
-                        if distance <= HYDROPHOBIC:
-                            self.on_hydrophobic(bitlist)
-                            interaction_flags[0] = 1
-                            break
-                    if interaction_flags[0]:
-                        break
-
-            if possible.aromatic:
-                for path in ligand_atom_group["rings"]:
-                    path3atoms = [ligand.GetAtom(i) for i in path[:3]]
-                    for ligand_id in path:
-                        for atom in self.atomGroup["aromatic"]:
-                            distance = ligand.GetAtom(ligand_id).GetDistance(atom)
-                            if distance <= AROMATIC:
-                                self.on_aromatic(bitlist, path3atoms, interaction_flags)
-                                break
-                        if interaction_flags[1] | interaction_flags[2]:
-                            break
-                    if interaction_flags[1] and interaction_flags[2]:
-                        break
-
-            if possible.acceptor:
-                for ligand_id in ligand_atom_group["h_accept"]:
-                    ligand_atom = ligand.GetAtomById(ligand_id)
-                    for atom, h_list in zip(
-                        self.atomGroup["h_donor"], self.atomGroup["h_donorh"]
-                    ):
-                        distance = ligand_atom.GetDistance(atom)
-                        if distance <= HBOND:
-                            angle_flag = 0
-                            for hydrogen in h_list:
-                                angle = atom.GetAngle(hydrogen, ligand_atom)
-                                if angle > HBOND_ANGLE:
-                                    angle_flag = 1
-                                    break
-
-                            if angle_flag:
-                                if self.simplified:
-                                    simp |= self.h_donor[self.AA_name]["bitarray"]
-                                if self.full:
-                                    full |= bitarray("0001000")
-                                if self.full_nobb:
-                                    full_nobb |= bitarray("0001000")
-                                interaction_flags[3] = 1
-                                break
-                    if interaction_flags[3]:
-                        break
-
-            if possible.donor:
-                for ligand_id, h_list in zip(
-                    ligand_atom_group["h_donor"], ligand_atom_group["h_donorh"]
+            if group["hydrophobic"] and self.atomGroup.get("hydrophobic"):
+                if any(
+                    ligand.GetAtomById(lid).GetDistance(atom) <= HYDROPHOBIC
+                    for lid in group["hydrophobic"] for atom in self.atomGroup["hydrophobic"]
                 ):
-                    ligand_atom = ligand.GetAtomById(ligand_id)
-                    for atom in self.atomGroup["h_accept"]:
-                        distance = ligand_atom.GetDistance(atom)
-                        if distance <= HBOND:
-                            angle_flag = 0
-                            for h in h_list:
-                                hydrogen = ligand.GetAtomById(h)
-                                angle = ligand_atom.GetAngle(hydrogen, atom)
-                                if angle > HBOND_ANGLE:
-                                    angle_flag = 1
-                                    break
-                            if angle_flag:
-                                if self.simplified:
-                                    simp |= self.h_accept[self.AA_name]["bitarray"]
-                                if self.full:
-                                    full |= bitarray("0000100")
-                                if self.full_nobb:
-                                    full_nobb |= bitarray("0000100")
-                                interaction_flags[4] = 1
-                        if interaction_flags[4]:
-                            break
+                    self._set_bit(full, full_nobb, 0)
 
-            if possible.negative:
-                for ligand_id in ligand_atom_group["negative"]:
-                    ligand_atom = ligand.GetAtomById(ligand_id)
-                    for atom in self.atomGroup["positive"]:
-                        distance = ligand_atom.GetDistance(atom)
-                        if distance <= ELECTROSTATIC:
-                            if self.simplified:
-                                simp |= self.positive[self.AA_name]["bitarray"]
-                            if self.full:
-                                full |= bitarray("0000010")
-                            if self.full_nobb:
-                                full_nobb |= bitarray("0000010")
-                            interaction_flags[5] = 1
+            if group["rings"] and self.protein_pi_rings:
+                for ring in group["rings"]:
+                    if len(ring) not in (5, 6):
+                        continue
+                    ring_atoms = [ligand.GetAtom(idx) for idx in ring]
+                    for protein_ring in self.protein_pi_rings:
+                        interaction_type = self._pi_stacking_type(ring_atoms, protein_ring)
+                        if interaction_type is not None:
+                            self._set_bit(full, full_nobb, interaction_type)
                             break
-                    if interaction_flags[5]:
+                    else:
+                        continue
+                    break
+
+            # Protein donor -> ligand acceptor (bit 3); ligand donor -> protein acceptor (bit 4).
+            if group["h_accept"]:
+                for ligand_id in group["h_accept"]:
+                    ligand_atom = ligand.GetAtomById(ligand_id)
+                    matched = any(
+                        ligand_atom.GetDistance(donor) <= HBOND
+                        and any(HBOND_ANGLE[0] <= h.GetAngle(donor, ligand_atom) <= HBOND_ANGLE[1] for h in hlist)
+                        for donor, hlist in zip(h_donors, h_donor_h)
+                    )
+                    if matched:
+                        self._set_bit(full, full_nobb, 3)
                         break
-
-            if possible.positive:
-                for ligand_id in ligand_atom_group["positive"]:
+            if group["h_donor"]:
+                for ligand_id, hlist in zip(group["h_donor"], group["h_donorh"]):
                     ligand_atom = ligand.GetAtomById(ligand_id)
-                    for atom in self.atomGroup["negative"]:
-                        distance = ligand_atom.GetDistance(atom)
-                        if distance <= ELECTROSTATIC:
-                            if self.simplified:
-                                simp |= self.negative[self.AA_name]["bitarray"]
-                            if self.full:
-                                full |= bitarray("0000001")
-                            if self.full_nobb:
-                                full_nobb |= bitarray("0000001")
-                            interaction_flags[6] = 1
-                            break
-                    if interaction_flags[6]:
-                        break
-
-            # calculate backbone
-            if self.full:
-                if ligand_atom_group["interactions"][0]:
-                    for ligand_id in ligand_atom_group["hydrophobic"]:
-                        ligand_atom = ligand.GetAtomById(ligand_id)
-                        bb_atom = self.heavyatoms[1]
-                        distance = ligand_atom.GetDistance(bb_atom)
-                        if distance <= HYDROPHOBIC:
-                            full |= bitarray("1000000")
-                            break
-                notPRO = False if self.AA_name == "PRO" else True
-                if ligand_atom_group["interactions"][3] and notPRO:
-                    for ligand_id in ligand_atom_group["h_accept"]:
-                        bb_atom = self.heavyatoms[0]
-                        ligand_atom = ligand.GetAtomById(ligand_id)
-                        distance = ligand_atom.GetDistance(bb_atom)
-                        if distance <= HBOND:
-                            hydrogen = self.hydrogens[0]
-                            angle = bb_atom.GetAngle(hydrogen, ligand_atom)
-                            if angle > HBOND_ANGLE:
-                                full |= bitarray("0001000")
-                                break
-                if ligand_atom_group["interactions"][2]:
-                    for ligand_id, h_list in zip(
-                        ligand_atom_group["h_donor"], ligand_atom_group["h_donorh"]
+                    if any(
+                        ligand_atom.GetDistance(acceptor) <= HBOND
+                        and any(HBOND_ANGLE[0] <= ligand.GetAtomById(h).GetAngle(ligand_atom, acceptor) <= HBOND_ANGLE[1] for h in hlist)
+                        for acceptor in h_acceptors
                     ):
-                        ligand_atom = ligand.GetAtomById(ligand_id)
-                        bb_atom = self.heavyatoms[3]
-                        distance = ligand_atom.GetDistance(bb_atom)
-                        if distance <= HBOND:
-                            angle_flag = 0
-                            for h in h_list:
-                                hydrogen = ligand.GetAtomById(h)
-                                angle = ligand_atom.GetAngle(hydrogen, bb_atom)
-                                if angle > HBOND_ANGLE:
-                                    angle_flag = 1
-                                    break
-                            if angle_flag:
-                                full |= bitarray("0000100")
-                                break
-
-    def calculateRef(self, ligand, ligand_atom_group):
-        possible_interactions = []
-        for x, y in zip(self.interactions, ligand_atom_group["interactions"]):
-            possible_interactions.append(
-                1
-            ) if x and y else possible_interactions.append(0)
-
-        # acceptor, donor, negative, positive refer to ligand role
-        Interaction = namedtuple(
-            "Interaction", "hydrophobic aromatic acceptor donor negative positive"
-        )
-        possible = Interaction._make(possible_interactions)
-
-        self.full_bit = self.full_bitstring.copy() if self.full else None
-        self.simp = self.simp_bitstring.copy() if self.simplified else None
-        self.nobb_bit = self.full_nobb_bitstring.copy() if self.full_nobb else None
-        bitlist = (self.simp, self.full_bit, self.nobb_bit)
-        interaction_flags = [0, 0, 0, 0, 0, 0, 0]
-
-        if possible.hydrophobic:
-            for ligand_id in ligand_atom_group["hydrophobic"]:
-                atom1 = ligand.GetAtomById(ligand_id)
-                for atom2 in self.atomGroup["hydrophobic"]:
-                    distance = atom1.GetDistance(atom2)
-                    if distance <= HYDROPHOBIC:
-                        self.on_hydrophobic(bitlist)
-                        interaction_flags[0] = 1
+                        self._set_bit(full, full_nobb, 4)
                         break
-                if interaction_flags[0]:
-                    break
 
-        if possible.aromatic:
-            for path in ligand_atom_group["rings"]:
-                path3atoms = [ligand.GetAtom(i) for i in path[:3]]
-                for ligand_id in path:
-                    for atom in self.atomGroup["aromatic"]:
-                        distance = ligand.GetAtom(ligand_id).GetDistance(atom)
-                        if distance <= AROMATIC:
-                            self.on_aromatic(bitlist, path3atoms, interaction_flags)
-
-                            break
-                    if interaction_flags[1] | interaction_flags[2]:
-                        break
-                if interaction_flags[1] and interaction_flags[2]:
-                    break
-
-        if possible.acceptor:
-            for ligand_id in ligand_atom_group["h_accept"]:
-                ligand_atom = ligand.GetAtomById(ligand_id)
-                for atom, h_list in zip(
-                    self.atomGroup["h_donor"], self.atomGroup["h_donorh"]
-                ):
-                    distance = ligand_atom.GetDistance(atom)
-                    if distance <= HBOND:
-                        angle_flag = 0
-                        for hydrogen in h_list:
-                            angle = atom.GetAngle(hydrogen, ligand_atom)
-                            if angle > HBOND_ANGLE:
-                                angle_flag = 1
-                                break
-
-                        if angle_flag:
-                            if self.simplified:
-                                self.simp |= self.h_donor[self.AA_name]["bitarray"]
-                            if self.full:
-                                self.full_bit |= bitarray("0001000")
-                            if self.full_nobb:
-                                self.nobb_bit |= bitarray("0001000")
-                            interaction_flags[3] = 1
-                            break
-                if interaction_flags[3]:
-                    break
-
-        if possible.donor:
-            for ligand_id, h_list in zip(
-                ligand_atom_group["h_donor"], ligand_atom_group["h_donorh"]
+            if group["negative"] and positive_atoms and any(
+                ligand.GetAtomById(lid).GetDistance(atom) <= ELECTROSTATIC
+                for lid in group["negative"] for atom in positive_atoms
             ):
-                ligand_atom = ligand.GetAtomById(ligand_id)
-                for atom in self.atomGroup["h_accept"]:
-                    distance = ligand_atom.GetDistance(atom)
-                    if distance <= HBOND:
-                        angle_flag = 0
-                        for h in h_list:
-                            hydrogen = ligand.GetAtomById(h)
-                            angle = ligand_atom.GetAngle(hydrogen, atom)
-                            if angle > HBOND_ANGLE:
-                                angle_flag = 1
-                                break
-                        if angle_flag:
-                            if self.simplified:
-                                self.simp |= self.h_accept[self.AA_name]["bitarray"]
-                            if self.full:
-                                self.full_bit |= bitarray("0000100")
-                            if self.full_nobb:
-                                self.nobb_bit |= bitarray("0000100")
-                            interaction_flags[4] = 1
-                    if interaction_flags[4]:
+                self._set_bit(full, full_nobb, 5)
+            if group["positive"] and negative_atoms and any(
+                ligand.GetAtomById(lid).GetDistance(atom) <= ELECTROSTATIC
+                for lid in group["positive"] for atom in negative_atoms
+            ):
+                self._set_bit(full, full_nobb, 6)
+
+            # Cation–pi and pi–cation use ProLIF's 4.5 Å and 0–30° criteria.
+            if group["positive"]:
+                for protein_ring in self.protein_pi_rings:
+                    centroid, normal = self._ring_geometry(protein_ring)
+                    if normal is not None and any(
+                        np.linalg.norm(ligand.GetAtomById(cation)._point() - centroid) <= CATION_PI
+                        and self._acute_angle(normal, ligand.GetAtomById(cation)._point() - centroid)
+                        <= PI_CATION_ANGLE[1]
+                        for cation in group["positive"]
+                    ):
+                        self._set_bit(full, full_nobb, 7)
+                        break
+            if positive_atoms:
+                for ring in group["rings"]:
+                    if len(ring) not in (5, 6):
+                        continue
+                    ring_atoms = [ligand.GetAtom(i) for i in ring]
+                    centroid, normal = self._ring_geometry(ring_atoms)
+                    if normal is not None and any(
+                        np.linalg.norm(atom._point() - centroid) <= CATION_PI
+                        and self._acute_angle(normal, atom._point() - centroid) <= PI_CATION_ANGLE[1]
+                        for atom in positive_atoms
+                    ):
+                        self._set_bit(full, full_nobb, 8)
                         break
 
-        if possible.negative:
-            for ligand_id in ligand_atom_group["negative"]:
-                ligand_atom = ligand.GetAtomById(ligand_id)
-                for atom in self.atomGroup["positive"]:
-                    distance = ligand_atom.GetDistance(atom)
-                    if distance <= ELECTROSTATIC:
-                        if self.simplified:
-                            self.simp |= self.positive[self.AA_name]["bitarray"]
-                        if self.full:
-                            self.full_bit |= bitarray("0000010")
-                        if self.full_nobb:
-                            self.nobb_bit |= bitarray("0000010")
-                        interaction_flags[5] = 1
+            # ProLIF XBDonor geometry: X···A <= 3.5 Å, AXD 130–180°,
+            # XAR 80–140°. A single bit records either directional case.
+            include_backbone = self.full and self.use_backbone
+            protein_acceptors = self._protein_halogen_acceptors(include_backbone)
+            for halogen_id in group.get("halogen", []):
+                halogen = ligand.GetAtomById(halogen_id)
+                donors = [
+                    neighbor.GetIdx()
+                    for neighbor in ligand.mol.GetAtomWithIdx(halogen_id).GetNeighbors()
+                    if neighbor.GetAtomicNum() in (6, 7, 14, 9, 17, 35, 53)
+                ]
+                for donor_id in donors:
+                    donor = ligand.GetAtomById(donor_id)
+                    for acceptor, acceptor_neighbors in protein_acceptors:
+                        distance = halogen.GetDistance(acceptor)
+                        if distance > HALOGEN_BOND:
+                            continue
+                        axd_angle = halogen.GetAngle(donor, acceptor)
+                        if not HALOGEN_AXD_ANGLE[0] <= axd_angle <= HALOGEN_AXD_ANGLE[1]:
+                            continue
+                        if not any(
+                            HALOGEN_XAR_ANGLE[0] <= acceptor.GetAngle(halogen, neighbor) <= HALOGEN_XAR_ANGLE[1]
+                            for neighbor in acceptor_neighbors
+                        ):
+                            continue
+                        backbone_o = self.heavyatoms[3] if len(self.heavyatoms) > 3 else None
+                        if acceptor is backbone_o:
+                            if full is not None:
+                                full[9] = True
+                        else:
+                            self._set_bit(full, full_nobb, 9)
                         break
-                if interaction_flags[5]:
+                    if (full is not None and full[9]) or (full_nobb is not None and full_nobb[9]):
+                        break
+                if (full is not None and full[9]) or (full_nobb is not None and full_nobb[9]):
                     break
 
-        if possible.positive:
-            for ligand_id in ligand_atom_group["positive"]:
-                ligand_atom = ligand.GetAtomById(ligand_id)
-                for atom in self.atomGroup["negative"]:
-                    distance = ligand_atom.GetDistance(atom)
-                    if distance <= ELECTROSTATIC:
-                        if self.simplified:
-                            self.simp |= self.negative[self.AA_name]["bitarray"]
-                        if self.full:
-                            self.full_bit |= bitarray("0000001")
-                        if self.full_nobb:
-                            self.nobb_bit |= bitarray("0000001")
-                        interaction_flags[6] = 1
-                        break
-                if interaction_flags[6]:
-                    break
-
-        # calculate backbone
-        if self.full:
-            if ligand_atom_group["interactions"][0]:
-                for ligand_id in ligand_atom_group["hydrophobic"]:
-                    ligand_atom = ligand.GetAtomById(ligand_id)
-                    bb_atom = self.heavyatoms[1]
-                    distance = ligand_atom.GetDistance(bb_atom)
-                    if distance <= HYDROPHOBIC:
-                        self.full_bit |= bitarray("1000000")
-                        break
-            notPRO = False if self.AA_name == "PRO" else True
-            if ligand_atom_group["interactions"][3] and notPRO:
-                for ligand_id in ligand_atom_group["h_accept"]:
-                    bb_atom = self.heavyatoms[0]
-                    ligand_atom = ligand.GetAtomById(ligand_id)
-                    distance = ligand_atom.GetDistance(bb_atom)
-                    if distance <= HBOND:
-                        hydrogen = self.hydrogens[0]
-                        angle = bb_atom.GetAngle(hydrogen, ligand_atom)
-                        if angle > HBOND_ANGLE:
-                            self.full_bit |= bitarray("0001000")
-                            break
-            if ligand_atom_group["interactions"][2]:
-                for ligand_id, h_list in zip(
-                    ligand_atom_group["h_donor"], ligand_atom_group["h_donorh"]
+            # Backbone contacts are included only in full, following legacy behavior.
+            if full is not None and self.use_backbone and self.heavyatoms:
+                if group["hydrophobic"] and len(self.heavyatoms) > 1 and any(
+                    ligand.GetAtomById(i).GetDistance(self.heavyatoms[1]) <= HYDROPHOBIC
+                    for i in group["hydrophobic"]
                 ):
-                    ligand_atom = ligand.GetAtomById(ligand_id)
-                    bb_atom = self.heavyatoms[3]
-                    distance = ligand_atom.GetDistance(bb_atom)
-                    if distance <= HBOND:
-                        angle_flag = 0
-                        for h in h_list:
-                            hydrogen = ligand.GetAtomById(h)
-                            angle = ligand_atom.GetAngle(hydrogen, bb_atom)
-                            if angle > HBOND_ANGLE:
-                                angle_flag = 1
-                                break
-                        if angle_flag:
-                            self.full_bit |= bitarray("0000100")
-                            break
+                    full[0] = True
+                # Backbone N-H donor -> ligand acceptor.
+                if self.AA_name != "PRO" and self.heavyatoms and self.hydrogens:
+                    backbone_n = self.heavyatoms[0]
+                    backbone_h = self.hydrogens[0]
+                    if any(
+                        ligand.GetAtomById(i).GetDistance(backbone_n) <= HBOND
+                        and HBOND_ANGLE[0] <= backbone_h.GetAngle(backbone_n, ligand.GetAtomById(i)) <= HBOND_ANGLE[1]
+                        for i in group["h_accept"]
+                    ):
+                        full[3] = True
+                # Ligand N-H/O-H donor -> backbone carbonyl oxygen.
+                if len(self.heavyatoms) > 3:
+                    backbone_o = self.heavyatoms[3]
+                    if any(
+                        ligand.GetAtomById(lid).GetDistance(backbone_o) <= HBOND
+                        and any(
+                            HBOND_ANGLE[0] <= ligand.GetAtomById(h).GetAngle(ligand.GetAtomById(lid), backbone_o) <= HBOND_ANGLE[1]
+                            for h in hlist
+                        )
+                        for lid, hlist in zip(group["h_donor"], group["h_donorh"])
+                    ):
+                        full[4] = True

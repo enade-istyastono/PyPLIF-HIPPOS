@@ -4,13 +4,13 @@ channels:
   - defaults
 dependencies:
     # Base depends
-  - python=3.7
+  - python=3.9
   - pip
 
     # Package dependencies
   - numpy
   - bitarray
-  - openbabel
+  - rdkit
   
     # Testing
   - pytest
@@ -19,6 +19,5 @@ dependencies:
 
     # Pip-only installs
   # - pip:
-  #   - openbabel-wheel
   #   - codecov
 
