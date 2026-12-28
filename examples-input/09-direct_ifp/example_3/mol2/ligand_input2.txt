@@ -1,2 +1,0 @@
-4BS.mol2
-4BU.mol2
